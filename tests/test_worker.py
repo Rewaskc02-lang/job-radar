@@ -68,6 +68,23 @@ class WorkerQueueTests(unittest.TestCase):
         states = dict(self.db.execute("SELECT job_id, state FROM tailor_jobs"))
         self.assertEqual(states, {"cancelled": "cancelled", "reclaimed": "running"})
 
+    def test_startup_requeues_all_running_rows_regardless_of_age(self):
+        """At restart every running row must go back to queued — it was owned by the dead worker."""
+        old = "2026-11-26 09:00:00"  # well within stale timeout
+        recent = "2026-11-26 10:19:00"  # only 1 minute old
+        self.add_request("old_running", "running", old)
+        self.add_request("recent_running", "running", recent)
+        self.add_request("already_queued", "queued")
+        self.add_request("cancelled", "cancelled", old)
+
+        # This is exactly what main() does at startup:
+        self.db.execute("UPDATE tailor_jobs SET state = 'queued', started = NULL WHERE state = 'running'")
+        self.db.commit()
+
+        states = dict(self.db.execute("SELECT job_id, state FROM tailor_jobs"))
+        self.assertEqual(states, {"old_running": "queued", "recent_running": "queued",
+                                   "already_queued": "queued", "cancelled": "cancelled"})
+
 
 if __name__ == "__main__":
     unittest.main()

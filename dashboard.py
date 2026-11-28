@@ -205,8 +205,10 @@ async def _cancel_tailor(body: TailorCancel, request: Request):
         return JSONResponse({"error": "bad origin"}, status_code=403)
     with db() as con:
         con.execute("BEGIN IMMEDIATE")
+        # Only queued jobs can be cancelled — a running job is mid-cv.run_request and cannot
+        # be interrupted cleanly; the user must wait for it to finish or time out.
         cur = con.execute("UPDATE tailor_jobs SET state = 'cancelled', finished = CURRENT_TIMESTAMP "
-                          "WHERE job_id = ? AND state IN ('queued', 'running')", (body.id,))
+                          "WHERE job_id = ? AND state = 'queued'", (body.id,))
         if cur.rowcount:
             return {"state": "cancelled"}
         row = con.execute("SELECT state FROM tailor_jobs WHERE job_id = ?", (body.id,)).fetchone()
@@ -699,6 +701,17 @@ def render_tailor(r, versions: list | None = None, now: datetime | None = None) 
     elif state == "cancelled":
         box = '<div class="box" role="status">Request cancelled.</div>'
         idle = True
+        # If a previous resume exists, show its downloads and history so the user doesn't
+        # lose access to it after cancelling a regeneration request.
+        if versions:
+            latest = versions[0]
+            has_pdf = bool(latest["pdf"])
+            tok = radar.file_token(r["id"])
+            tex = f'<a class="btn{" " if has_pdf else " primary"}" href="/files/{tok}.tex" download>LaTeX source</a>'
+            pdf = (f'<a class="btn primary grow" href="/files/{tok}.pdf" download>{icon("download")}Resume (PDF)</a>'
+                   if has_pdf else "")
+            box += (f'<div class="dl">{pdf}{tex}</div>'
+                    f'<div class="boxfoot">{render_regen(r, versions)}{render_history(r, versions, state)}</div>')
     elif state == "failed":
         box = (f'<div class="box fail" role="alert"><div class="frow">{icon("xcircle", 18)}<div>'
                f'<strong>Couldn\'t tailor this resume.</strong><div class="mono">{e(r["tj_error"] or "unknown error")}</div>'

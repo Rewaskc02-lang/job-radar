@@ -109,6 +109,16 @@ class RenderingTests(unittest.TestCase):
         self.assertIn("Request cancelled.", out)
         self.assertIn('data-act="tailor"', out)
 
+    def test_cancelled_tailor_with_existing_resume_shows_download_links(self):
+        """Cancelling a regeneration must not hide the previously generated resume."""
+        versions = [{"n": 1, "created": "2026-11-26 10:00:00", "role": "SWE", "lang": "en",
+                     "pdf": 1, "label": "", "keep": 0}]
+        out = d.render_tailor(Row(id="t:1", tj_state="cancelled"), versions=versions)
+
+        self.assertIn("Request cancelled.", out)
+        self.assertIn("Resume (PDF)", out)   # download link must be present
+        self.assertIn("LaTeX source", out)
+
     def test_done_state_with_pdf_and_warnings(self):
         warnings = json.dumps(["Not found in your master CV, please verify: Kubernetes, Terraform"])
         out = d.render_tailor(Row(id="t:1", score=78, tj_state="done", tj_pdf=1, tj_warnings=warnings,
@@ -475,6 +485,19 @@ class RouteTests(unittest.TestCase):
         self.assertEqual(self.row("SELECT state FROM tailor_jobs"), ("cancelled",))
         self.assertEqual(self.call(d.cancel_tailor, d.TailorCancel(id="missing"))[0], 404)
         self.assertEqual(self.call(d.cancel_tailor, d.TailorCancel(id="t:1"))[0], 409)
+
+    def test_cancel_running_job_is_rejected(self):
+        """A running job cannot be cancelled — the worker can't be interrupted mid-run."""
+        self.call(d.request_tailor, d.TailorRequest(id="t:1"))
+        con = sqlite3.connect(radar.DB_PATH)
+        con.execute("UPDATE tailor_jobs SET state = 'running', attempt = 1")
+        con.commit()
+        con.close()
+
+        status, body = self.call(d.cancel_tailor, d.TailorCancel(id="t:1"))
+
+        self.assertEqual(status, 409)
+        self.assertEqual(self.row("SELECT state FROM tailor_jobs"), ("running",))
 
     def test_retry_requeues_active_request_without_losing_its_options(self):
         self.call(d.request_tailor, d.TailorRequest(id="t:1", notes="keep these", base=1, label="final"))
