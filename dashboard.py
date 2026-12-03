@@ -173,6 +173,10 @@ async def _request_tailor(body: TailorRequest, request: Request):
         row = con.execute("SELECT state FROM tailor_jobs WHERE job_id = ?", (body.id,)).fetchone()
         if row and row["state"] in ("queued", "running"):
             if body.retry:
+                if row["state"] == "running":
+                    heartbeat = con.execute("SELECT updated FROM worker_heartbeat WHERE id = 1").fetchone()
+                    if heartbeat and not worker_offline(heartbeat["updated"]):
+                        return JSONResponse({"error": "request is still running"}, status_code=409)
                 con.execute("UPDATE tailor_jobs SET state = 'queued', requested = CURRENT_TIMESTAMP, started = NULL, "
                             "finished = NULL, error = NULL WHERE job_id = ?", (body.id,))
                 return {"state": "queued"}
@@ -207,9 +211,18 @@ async def _cancel_tailor(body: TailorCancel, request: Request):
         con.execute("BEGIN IMMEDIATE")
         # Only queued jobs can be cancelled — a running job is mid-cv.run_request and cannot
         # be interrupted cleanly; the user must wait for it to finish or time out.
-        cur = con.execute("UPDATE tailor_jobs SET state = 'cancelled', finished = CURRENT_TIMESTAMP "
-                          "WHERE job_id = ? AND state = 'queued'", (body.id,))
-        if cur.rowcount:
+        queued = con.execute("SELECT 1 FROM tailor_jobs WHERE job_id = ? AND state = 'queued'",
+                             (body.id,)).fetchone()
+        if queued:
+            previous = con.execute(
+                "SELECT created, pdf, warnings FROM resume_versions WHERE job_id = ? ORDER BY n DESC LIMIT 1",
+                (body.id,)).fetchone()
+            if previous:
+                con.execute("UPDATE tailor_jobs SET state = 'done', finished = ?, pdf = ?, warnings = ?, "
+                            "error = NULL, started = NULL WHERE job_id = ? AND state = 'queued'",
+                            (previous["created"], previous["pdf"], previous["warnings"], body.id))
+            else:
+                con.execute("DELETE FROM tailor_jobs WHERE job_id = ? AND state = 'queued'", (body.id,))
             return {"state": "cancelled"}
         row = con.execute("SELECT state FROM tailor_jobs WHERE job_id = ?", (body.id,)).fetchone()
     if row is None:
@@ -294,6 +307,11 @@ def parse_ts(s: str | None) -> datetime | None:
         return datetime.strptime((s or "")[:19], "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc).astimezone(BERLIN)
     except ValueError:
         return None
+
+
+def worker_offline(heartbeat: str | None, now: datetime | None = None) -> bool:
+    heartbeat_at = parse_ts(heartbeat)
+    return heartbeat_at is None or (now or datetime.now(BERLIN)) - heartbeat_at > timedelta(seconds=30)
 
 
 def fmt_day(s: str | None) -> str:
@@ -678,17 +696,27 @@ def render_tailor(r, versions: list | None = None, now: datetime | None = None) 
         elapsed = (now - requested_at).total_seconds() if requested_at else 0
         slow = elapsed >= 300
         what = "Waiting in the queue…" if state == "queued" else "Tailoring resume…"
+        offline = worker_offline(r["tj_heartbeat"], now)
         if slow:
-            box = ('<div class="box pend" role="alert"><div class="prow"><strong>Taking longer than expected.</strong></div>'
-                   '<span class="small muted">You can retry this request or cancel it.</span>'
-                   '<div class="actions"><button type="button" class="btn" data-act="tailor-retry">Retry</button>'
-                   '<button type="button" class="btn" data-act="tailor-cancel">Cancel</button></div></div>')
+            actions = ""
+            if state == "queued":
+                message = "You can retry this request or cancel it."
+                actions = ('<div class="actions"><button type="button" class="btn" data-act="tailor-retry">Retry</button>'
+                           '<button type="button" class="btn" data-act="tailor-cancel">Cancel</button></div>')
+            elif offline:
+                message = "The worker is offline. You can retry this request."
+                actions = '<div class="actions"><button type="button" class="btn" data-act="tailor-retry">Retry</button></div>'
+            else:
+                message = "The worker is still processing this request."
+            box = (f'<div class="box pend" role="alert"><div class="prow"><strong>Taking longer than expected.</strong></div>'
+                   f'<span class="small muted">{message}</span>{actions}</div>')
         else:
             box = (f'<div class="box pend" role="status"><div class="prow"><span class="spin" aria-hidden="true"></span>'
                    f'<span>{what} <span class="muted">usually about a minute</span></span></div>'
                    f'<div class="bar"><i></i></div><span class="small muted">{time_label + " " + started + " · " if started else ""}'
                    "you can keep triaging; this card updates on its own.</span>"
-                   '<div class="actions"><button type="button" class="btn" data-act="tailor-cancel">Cancel</button></div></div>')
+                   + ('<div class="actions"><button type="button" class="btn" data-act="tailor-cancel">Cancel</button></div>'
+                      if state == "queued" else "") + '</div>')
         heartbeat = r["tj_heartbeat"]
         heartbeat_at = parse_ts(heartbeat)
         if heartbeat_at is None:

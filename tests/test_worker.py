@@ -77,9 +77,7 @@ class WorkerQueueTests(unittest.TestCase):
         self.add_request("already_queued", "queued")
         self.add_request("cancelled", "cancelled", old)
 
-        # This is exactly what main() does at startup:
-        self.db.execute("UPDATE tailor_jobs SET state = 'queued', started = NULL WHERE state = 'running'")
-        self.db.commit()
+        worker.startup(self.db)
 
         states = dict(self.db.execute("SELECT job_id, state FROM tailor_jobs"))
         self.assertEqual(states, {"old_running": "queued", "recent_running": "queued",

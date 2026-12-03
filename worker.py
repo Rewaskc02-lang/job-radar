@@ -82,6 +82,12 @@ def _heartbeat_loop(stop: threading.Event) -> None:
         db.close()
 
 
+def startup(db: sqlite3.Connection) -> None:
+    """Requeue requests left running by the previous worker process."""
+    db.execute("UPDATE tailor_jobs SET state = 'queued', started = NULL WHERE state = 'running'")
+    db.commit()
+
+
 def main() -> int:
     radar.load_env()
     db = radar.open_db()
@@ -89,8 +95,7 @@ def main() -> int:
     # worker process which is now dead. The age-based check (requeue_stale) is only called
     # between jobs in the main loop, never from the heartbeat thread, so a live worker can
     # never re-queue its own in-flight job.
-    db.execute("UPDATE tailor_jobs SET state = 'queued', started = NULL WHERE state = 'running'")
-    db.commit()
+    startup(db)
     signal.signal(signal.SIGTERM, _on_signal)
     signal.signal(signal.SIGINT, _on_signal)
     radar.log("tailor worker started")
